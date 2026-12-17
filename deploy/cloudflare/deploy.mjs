@@ -2,44 +2,51 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { containerEnvironment, requiredSecrets } from './runtime.mjs';
+import { createHmac } from 'node:crypto';
+import { originHost, primaryHost } from './origin.mjs';
 
-// Workers Builds stores this as one encrypted build secret. Copy only the
-// application secrets into a temporary JSON file outside the Docker context;
-// never print the values or pass them as command-line arguments.
-const source = process.env.SUB2API_RUNTIME_SECRETS;
-if (!source) throw new Error('Missing encrypted SUB2API_RUNTIME_SECRETS build variable');
-const parsed = JSON.parse(source);
-containerEnvironment(parsed);
-const secrets = Object.fromEntries(requiredSecrets.map((name) => [name, parsed[name]]));
+// Dedicated origin credential, independent of the new application's signing key.
+// Only the derived value is supplied to Wrangler. No legacy database access is needed.
+function originSecret() {
+  const source = process.env.SUB2API_RUNTIME_SECRETS;
+  if (!source) throw new Error('Missing encrypted SUB2API_RUNTIME_SECRETS build variable');
+  let key;
+  try { key = JSON.parse(source).JWT_SECRET; }
+  catch { throw new Error('Invalid build secret format'); }
+  if (typeof key !== 'string' || !/^[a-f0-9]{64}$/i.test(key)) throw new Error('Invalid build key');
+  return createHmac('sha256', key).update('contacts/origin/v1/' + originHost).digest('hex');
+}
+
+const proof = originSecret();
 if (process.argv.includes('--check-only')) {
-  console.log(`Validated ${requiredSecrets.length} required runtime secrets; values are not displayed.`);
+  console.log('Build secret validated.');
 } else {
-  // Wrangler activates the Worker before provisioning the container. Check
-  // entitlement first so a missing paid plan cannot replace a working version
-  // with a Worker whose container is unavailable.
-  const apiToken = process.env.CLOUDFLARE_API_TOKEN;
-  if (!apiToken) throw new Error('Missing CLOUDFLARE_API_TOKEN for Containers preflight');
-  const accountId = 'e090d615d06b656253822b7e79ea6b6c';
-  const preflight = await fetch(`https://api.cloudflare.com/client/v4/accounts/${accountId}/containers/me`, {
-    headers: { authorization: `Bearer ${apiToken}` },
-    signal: AbortSignal.timeout(30_000),
+  const headers = {
+    'X-Contacts-Origin': proof, 'X-Contacts-Host': primaryHost, 'X-Contacts-Client': '127.0.0.1',
+  };
+  const endpoint = 'https://' + originHost;
+  const check = await fetch(endpoint + '/health', {
+    headers, redirect: 'manual', signal: AbortSignal.timeout(20000),
   });
-  const result = await preflight.json().catch(() => null);
-  if (!preflight.ok || result?.success !== true) {
-    throw new Error(`Containers preflight failed (HTTP ${preflight.status}). Check Workers Paid activation and build token Containers permissions. No deployment was started.`);
+  if (check.status !== 200 || (await check.json().catch(() => null))?.status !== 'ok') {
+    throw new Error('Origin preflight failed (HTTP ' + check.status + '). Deployment cancelled.');
   }
-  console.log('Containers access preflight passed.');
+  const setup = await fetch(endpoint + '/setup/status', {
+    headers, redirect: 'manual', signal: AbortSignal.timeout(20000),
+  });
+  if (setup.status !== 200 || (await setup.json().catch(() => null))?.data?.needs_setup !== false) {
+    throw new Error('Origin setup check failed. Deployment cancelled.');
+  }
+  console.log('Origin preflight passed.');
   const directory = mkdtempSync(join(tmpdir(), 'sub2api-deploy-'));
-  const path = join(directory, 'runtime-secrets.json');
+  const path = join(directory, 'origin.json');
   try {
-    writeFileSync(path, JSON.stringify(secrets), { mode: 0o600 });
+    writeFileSync(path, JSON.stringify({ ORIGIN_AUTH: proof }), { mode: 0o600 });
     const childEnv = { ...process.env };
     delete childEnv.SUB2API_RUNTIME_SECRETS;
     const result = spawnSync('npx', [
       '--yes', 'wrangler@4.163.0', 'deploy', '--config', 'wrangler.containers.jsonc',
-      '--secrets-file', path,
-      ...(process.argv.includes('--worker-only') ? ['--containers-rollout=none'] : []),
+      '--secrets-file', path, '--containers-rollout=none',
     ], { stdio: 'inherit', env: childEnv, shell: false });
     if (result.error) throw result.error;
     process.exitCode = result.status ?? 1;
